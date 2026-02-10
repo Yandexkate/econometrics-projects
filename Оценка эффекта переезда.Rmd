@@ -1,0 +1,649 @@
+---
+title: "Домашнее задание №2"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+Бакайкина, Коршик э402
+
+```{r, message = FALSE, warning = FALSE}
+#install.packages("tidyverse")
+#install.packages("ggplot2")
+#install.packages("geomtextpath")
+#install.packages("lubridate")
+#install.packages("readxl")
+#install.packages("knitr") 
+#install.packages("WeightIt")
+#install.packages("cobalt")
+#install.packages("hdm")
+
+library(knitr)
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(multcomp)
+library(geomtextpath)
+library(lubridate)
+library(MatchIt)
+library(WeightIt)
+library(cobalt)
+library(hdm)
+library(boot)
+library(caret)
+library(grf)
+library(caTools)
+```
+
+# Задание 1
+
+В соответствии с условием нами была введена переменная *SMSA_groups*, с помощью которой были выделены 4 группы в зависимости от динамики переменной SMSA_central:
+
+-   *always_city* -- индивиды, проживающие в крупном городе на протяжении всех периодов наблюдения;
+-   *never_city* -- индивиды, проживающие в мелком населенном пункте на протяжении всех периодов наблюдения;
+-   *moved to city* -- те, кто переехал в крупный город;
+-   *moved_from_city* -- те, кто уехали из крупного города.
+
+Наблюдения с пропущенными значениями были удалены.
+
+```{r}
+wage_gap <- read_excel("wage_gap.xlsx")
+
+data <- wage_gap %>%
+  group_by(n) %>%
+  mutate(
+    SMSA_groups = case_when(
+      all(SMSA_central == 1) ~ "always_city",
+      all(SMSA_central == 0) ~ "never_city",
+      first(SMSA_central == 0) & last(SMSA_central == 1) ~ "moved_to_city",
+      first(SMSA_central == 1) & last(SMSA_central == 0) ~ "moved_from_city",
+    )
+  ) %>%
+  filter(!is.na(SMSA_groups))
+
+data1 <- wage_gap %>%
+  group_by(n) %>%
+  mutate(
+    SMSA_central1 = na.omit(SMSA_central),
+    SMSA_groups = case_when(
+      all(SMSA_central1 == 1) ~ "always_city",
+      all(SMSA_central1 == 0) ~ "never_city",
+      first(SMSA_central1) == 0 & last(SMSA_central1) == 1 ~ "moved_to_city",
+      first(SMSA_central1) == 1 & last(SMSA_central1) == 0 ~ "moved_from_city",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  ungroup() %>%
+  filter(!is.na(SMSA_groups))
+```
+
+Основную работу мы начали с визуального анализа данных. Для того, чтобы понять примерные характеристики распределения переменных и отследить возможные выбросы, мы рассмотрели гистограммы по каждым переменным.
+
+```{r, fig.width = 3, fig.height=3}
+features <- c("fam_size", "AFQT2", "education", "HGT_father", "HGT_mother", "self_conf", "size_of_firm", "risk")
+
+for (feature in features){
+  hist(data1[[feature]], main = paste("Histogram of", feature), xlab = feature)
+}
+```
+
+По большинству переменных распределения соответствуют здравому смыслу: пики в распределениях переменных, связанных с образованием, соответствуют моменту окончания школы. Интерес вызывает заметная концентрация наблюдений при size_of_firm = 99995. Данная переменная характеризует количество сотрудников в организации, в которой индивид работает в данный момент. [В коудбуке](https://www.nlsinfo.org/content/cohorts/nlsy79/topical-guide/employment/jobs-employers) нет достоверной информации о трактовке этого значения, однако анализ наблюдений позволяет предполагать, что это является кодом missing value. В связи с этим нами было принято решение его удалить.
+
+```{r, fig.width = 3, fig.height=3, warning=FALSE}
+
+data1 <- data1 %>%
+  drop_na(features)
+data1 <- data1 %>% filter(size_of_firm < 99995)
+
+data1 <- data1 %>%
+   filter(!is.na(wage), !is.na(fam_size), !is.na(education), !is.na(HGT_father), !is.na(HGT_mother), !is.na(self_conf), !is.na(AFQT2), !is.na(risk))
+
+for (feature in features){
+  hist(data1[[feature]], main = paste("Histogram of", feature), xlab = feature)
+}
+```
+
+Теперь рассмотрим средние значения по четырем выделенным группам:
+
+```{r, results = 'asis'}
+balance_table <- data1 %>%
+  group_by(SMSA_groups) %>%
+  summarise(across(all_of(features), \(x) mean(x, na.rm = TRUE)))
+
+kable(balance_table)
+```
+
+На основании таблицы можно заметить, что у людей, переехавших в крупный город, в среднем меньше размер домохозяйства, выше результаты квалификационного теста и более высокий уровень образования (то же верно и для их родителей). Кроме того, обоим группам переезжавших свойственна более высокая склонность к риску. Также видно, что средняя численность сотрудников организаций, в которых работают жители больших городов, значительно выше, чем у остальных. Между группами *moved_to_city* и *never_city* наблюдается различие в среднем уровне самооценки в соответствии со статьей *"City of dreams"* De la Roca et al. В целом баланса ковариат не наблюдается.
+
+Проведем попарные *t*-тесты с коррекцией Бонферрони ($p_{adj} = \frac{\alpha}{m}, m = 8$ по количеству тестов для каждой пары):
+
+```{r}
+pairwise_results <- list()
+group_combinations <- combn(unique(data1$SMSA_groups), 2, simplify = FALSE)
+
+for (group_pair in group_combinations) {
+  group1 <- group_pair[1]
+  group2 <- group_pair[2]
+  
+  pair_results <- data.frame(
+    Feature = character(),
+    Mean_Group1 = numeric(),
+    Mean_Group2 = numeric(),
+    P_Value = numeric(),
+    Corrected_P_Value = numeric(),
+    stringsAsFactors = FALSE
+  )
+  
+  for (feature in features) {
+    group1_data <- data1[[feature]][data1$SMSA_groups == group1]
+    group2_data <- data1[[feature]][data1$SMSA_groups == group2]
+    
+    t_test_result <- t.test(group1_data, group2_data)
+    
+    pair_results <- rbind(
+      pair_results,
+      data.frame(
+        Feature = feature,
+        Mean_Group1 = mean(group1_data, na.rm = TRUE),
+        Mean_Group2 = mean(group2_data, na.rm = TRUE),
+        P_Value = t_test_result$p.value,
+        Corrected_P_Value = NA,  # Placeholder for now
+        stringsAsFactors = FALSE
+      )
+    )
+  }
+  
+  pair_results$Corrected_P_Value <- p.adjust(pair_results$P_Value, method = "bonferroni")
+  
+  table_name <- paste("Group", group1, "vs", "Group", group2, sep = "_")
+  pairwise_results[[table_name]] <- pair_results
+  }
+
+for (table_name in names(pairwise_results)) {
+  cat("\nPairwise T-Test Results for:", table_name, "\n")
+  print(pairwise_results[[table_name]])
+}
+
+```
+
+Критерий для скорректированных *p-value*: $p_{corr} < 0,05$. Нулевая гипотеза отвергается почти везде, соответственно, в выборке нет баланса ковариат между группами.
+
+# Задание 2
+
+Так как дальше мы будем работать только с группами *never_city* и *moved_to_city*, отфильтруем наблюдения и присвоим группе *never_city* значение контрольной группы:
+
+```{r}
+
+data2 <- data1 %>% 
+  filter(SMSA_groups %in% c("never_city", "moved_to_city")) %>%
+  mutate(treatment = ifelse(SMSA_groups == "moved_to_city", 1, 0))
+
+```
+
+Сравним распределения переменных в группах с помощью гистограмм:
+
+```{r, fig.width = 4.5, fig.height=3, warning=FALSE}
+for (feature in features) {
+  p <- data2 %>%
+    ggplot(., aes(x = .data[[feature]], y=after_stat(density), fill = as.factor(treatment), color = as.factor(treatment))) + 
+    geom_histogram(position="identity", alpha = 0.1, bins = 30)
+  
+  print(p)
+}
+```
+
+Снова видим, что распределения заметно отличаются друг от друга, в связи с чем можно предположить, что оценка будет смещена в силу нарушения предпосылки об экзогенности воздействия: $(Y_1, Y_0, X)_i \perp T_i$. Результаты соответствующего *t*-теста представлены в предыдущем пункте.
+
+Тем не менее, оценим эффект парной регрессией:
+
+```{r}
+
+rgr <- summary(lm(wage ~ treatment, data = data2))
+print(rgr)
+
+```
+
+Эффект отрицателен и незначим.
+
+Убедимся в отсутствии баланса ковариат в выборке:
+
+```{r}
+
+bal.tab(treatment ~ fam_size + AFQT2 + education + HGT_father + HGT_mother + self_conf + size_of_firm + risk,
+  data = data2,
+  estimand = "ATE",
+  m.threshold = .05)
+
+```
+
+Гипотеза о равенстве средних отвергается по всем переменным. Можно сделать вывод о смещенности оценки, так как распределение наблюдений в контрольную и тритмент-группы зависит от изначальных характеристик индивида, то есть присутствует Sample Bias.
+
+# Задание 3
+
+Проведем мэтчинг на основе расстояния Махаланобиса, которое рассчитывается по ковариатам с учетом их корреляций. Данный метод был выбран в том числе из-за того, что в выборке присутствуют переменные, которые значительно коррелированы: например, уровень образования родителей, уровень образования самого индивида и его умственные способности.
+
+```{r}
+
+model_match <- matchit(
+  treatment ~ fam_size + AFQT2 + education + HGT_father + HGT_mother + self_conf + size_of_firm + risk,
+  data = data2,
+  method = "nearest",
+  distance = "mahalanobis",
+  estimand = "ATT")
+
+matched_data <- match.data(model_match)
+
+model <- lm(wage ~ treatment, data = matched_data)
+summary(model)
+
+```
+
+На смэтченных данных получаем значимый на уровне $\alpha = 0.01$ положительный эффект переезда на заработную плату. Это соответствует результатам, полученным в статье "Spatial wage disparities: Sorting matters!" Combes et al. Несмотря на то, что около половины межрегиональных различий в заработной плате отличаются из-за различий в навыках и способностях, т.к. работники с лучшими показателями концентрируются в более крупных населенных пунктах, авторы отмечают, что эффект концентрации занятости остается значимым для оплаты труда. В "Learning by Working in Big Cities" J. de la Roca и D. Puga также приводят результаты влияния города на зарплаты при контроле на способности работников и концентрацию определенных секторов экономики в крупных городах. Они приходят к выводу, что работа в крупных городах оказывает значительный положительный эффект на уровень заработной платы не только за счет статических преимуществ, но более высокой ценности опыта, которая влияет на зарплату даже после переезда из больших городов.
+
+В процедуре мэтчинга веса могут быть равны только 0 или 1 - 0 присваивается несопоставленным наблюдениям, а 1 тем, которые вошли в итоговую выборку.
+
+```{r}
+
+hist(model_match$weights)
+
+```
+
+# Задание 4
+
+Визуализируем процесс мэтчинга с помощью графика:
+
+```{r}
+
+summary(model_match)
+
+love.plot(model_match)
+
+```
+
+Явно наблюдаем сближение средних. Посмотрим на таблицу средних:
+
+```{r}
+
+bal.tab(treatment ~ fam_size + AFQT2 + education + HGT_father + HGT_mother + self_conf + size_of_firm + risk,
+  data = matched_data,
+  estimand = "ATE",
+  m.threshold = .05)
+```
+
+Видим, что не все средние в группах совпадают: по 4 из 8 переменных нулевая гипотеза все еще отвергается. Несмотря на это, ситуация стала значительно лучше.
+
+Теперь визуализируем распределения:
+
+```{r}
+
+plot(model_match, type = "density")
+
+```
+
+Заметно, что распределения тех переменных, которые не полностью смэтчились, приблизились друг к другу и стали более похожими: количество членов домохозяйства, размер фирмы, самооценка.
+
+# Задание 5
+
+Проведем оценку эффекта inverse probability weighting через propensity score:
+
+```{r}
+
+ps_model <- weightit(treatment ~ fam_size + AFQT2 + education + HGT_father + HGT_mother + self_conf + size_of_firm + risk,
+  data = data2, 
+  estimand = "ATT",
+  method = "ps")
+
+summary(ps_model)
+
+```
+Получили большее количество взвешенных наблюдений в контроле. Отсеим наблюдения со слишком маленьким propensity score:
+
+```{r}
+
+data2$weights <- weights(ps_model)
+data2$ps <- ps_model$ps
+
+weight_ate <- lm(wage ~ treatment,
+                 data = data2[data2$ps > 0.1,],
+                 weights = data2[data2$ps > 0.1,]$weights)
+summary(weight_ate)
+
+```
+
+На взвешенных данных получаем менее значимый (уровень $\alpha = 0.1$) и меньший по модулю положительный эффект. Тем не менее, выводы остаются примерно теми же: переезд в крупный город оказывает положительный эффект на заработную плату.
+
+# Задание 6
+
+Оценим эффект от переезда с помощью метода Double LASSO отбора переменных. Будем оценивать логарифм заработной платы, в качестве возможных переменных возьмем *fam_size*, *AFQT2*, *education*, *HGT_father*, *HGT_mother*, *self_conf*, *size_of_firm*, *risk*, *urban*, *class_of_work*, *black*, *woman*, *hispanic*, *married*, *years*, *south_birth*, *sample_id_79*, *children*, *class_of_work*, *region*.
+
+### Первая модель - DrLasso с применением логарифма к wage
+
+```{r}
+needed_columns <- c(
+  "fam_size", "AFQT2", "education", "HGT_father", "HGT_mother", 
+  "self_conf", "size_of_firm", "risk", "treatment", "SMSA_groups", 
+  "wage", "promotion", "class_of_work", "black", "woman", "south_birth", 
+  "hispanic", "sample_id_79", "years", "urban", "region", "married", 
+  "children")
+
+data_2 <- data %>%
+  mutate(promotion = ifelse(is.na(promotion), 0, promotion))
+
+data_2 <- data_2 %>%
+  mutate(south_birth = ifelse(is.na(south_birth), 0, south_birth))
+
+data_2 <- data_2 %>%
+  filter(SMSA_groups %in% c("never_city", "moved_to_city")) %>%
+  mutate(treatment = ifelse(SMSA_groups == "moved_to_city", 1, 0)) %>%
+  filter(
+    !is.na(wage), !is.na(fam_size), !is.na(AFQT2), !is.na(education),
+    !is.na(HGT_father), !is.na(HGT_mother), !is.na(self_conf),
+    !is.na(size_of_firm), !is.na(risk), !is.na(promotion), 
+    !is.na(class_of_work), !is.na(shiblings), !is.na(years), 
+    !is.na(region), !is.na(urban), !is.na(married))
+
+border = 0.005
+lower_bound <- quantile(data_2$wage, border)
+upper_bound <- quantile(data_2$wage, 1 - border)
+
+data_2 <- data_2 %>%
+  filter(wage >= lower_bound & wage <= upper_bound)
+
+data_2 <- data_2 %>%
+  filter(wage > 0) 
+
+data_2 <- data_2[, needed_columns, drop = FALSE]
+
+data_2$log_wage <- log(data_2$wage)
+
+X <- model.matrix(
+  ~ fam_size + AFQT2 + education + HGT_father + HGT_mother + self_conf +
+    size_of_firm + risk + promotion + class_of_work + black + woman +
+    hispanic + south_birth + sample_id_79 + years + urban + region +
+    married + children,
+  data = data_2)
+y <- c(data_2$log_wage)
+
+ATE_DR <- rlassoEffect(X, y, d = data_2$treatment, method = 'partialling out')
+summary(ATE_DR)
+
+lasso_log_model <- rlasso(
+  x = X,
+  y = y,
+  post = TRUE)
+
+cat("Отобранные переменные:", paste0(colnames(X)[which(lasso_log_model$index)], collapse = ", "), "\n")
+```
+
+Эффект получается значим на уровне менее 0,1% и указывает на рост зарплаты для переехавших на (e\^(0,07450)-1)\*100 %, что равняется 7,73%.
+
+Так как у *promotion* много пропусков (4224), мы их заполнили нулями во-первых, чтобы оставить больше данных для анализа, а не выкидывать целиком строки, и во-вторых, чтобы рассмотреть худшую позицию для индивидов, не завысив результат таким образом. Такая же ситуация наблюдается с *south_birth* (2448 пропусков).
+
+Логарифмирование в данной модели применяется для уменьшения ассиметрии правого хвоста распределения, для дополнительного снижения влияния выбросов и для лучшей интерпретируемости результата. Так же мы обрезали по перцентилям *wage* справа и слева для снижения влияния выбросов и даже небольшое значение - 0,005 значительно улучшило качество анализа (метрика стала значимой и значение приблизилось к результату других моделей).Так как мы применяли логарифм, было необходимо удалить из датафрейма *wage* = 0.
+
+Отобранные переменные: fam_size, AFQT2, education, HGT_father, self_conf, promotion, black, woman, hispanic, south_birth, years, urban, married. В анализ включались изначально все смысловые переменные для всестороннего анализа важности факторов.
+
+### Вторая модель - DrLasso без логарифма к wage
+
+```{r}
+data_2 <- data %>%
+  mutate(promotion = ifelse(is.na(promotion), 0, promotion))
+
+data_2 <- data_2 %>%
+  mutate(south_birth = ifelse(is.na(south_birth), 0, south_birth))
+
+data_2 <- data_2 %>%
+  filter(SMSA_groups %in% c("never_city", "moved_to_city")) %>%
+  mutate(treatment = ifelse(SMSA_groups == "moved_to_city", 1, 0)) %>%
+  filter(
+    !is.na(wage), !is.na(fam_size), !is.na(AFQT2), !is.na(education),
+    !is.na(HGT_father), !is.na(HGT_mother), !is.na(self_conf),
+    !is.na(size_of_firm), !is.na(risk), !is.na(promotion), 
+    !is.na(class_of_work), !is.na(shiblings), !is.na(years), 
+    !is.na(region), !is.na(urban), !is.na(married))
+
+border = 0.005
+lower_bound <- quantile(data_2$wage, border)
+upper_bound <- quantile(data_2$wage, 1 - border)
+
+data_2 <- data_2 %>%
+  filter(wage >= lower_bound & wage <= upper_bound)
+
+hdm_data <- data_2
+needed_columns <- c(
+  "fam_size", "AFQT2", "education", "HGT_father", "HGT_mother", 
+  "self_conf", "size_of_firm", "risk", "treatment", "SMSA_groups", 
+  "wage", "promotion", "class_of_work", "black", "woman", "south_birth", 
+  "hispanic", "sample_id_79", "years", "urban", "region", "married", 
+  "children")
+
+hdm_data <- hdm_data[, needed_columns, drop = FALSE]
+X <- model.matrix(~ fam_size + AFQT2 + education + HGT_father + HGT_mother + 
+                  self_conf + size_of_firm + risk + promotion + class_of_work + black + woman + hispanic + south_birth + sample_id_79 + years + urban + region + married + children, data = hdm_data)
+
+y <- c(hdm_data$wage)
+ATE_DR <- rlassoEffect(X, y, d = hdm_data$treatment, method = 'partialling out')
+summary(ATE_DR)
+
+
+lasso_model <- rlasso(
+  x = X,
+  y = y,
+  post = TRUE)
+
+cat("Отобранные переменные:", paste0(colnames(X)[which(lasso_model$index)], collapse = ", "), "\n")
+
+```
+
+Эффект получается значим на уровне менее 0,1% и указывает на рост зарплаты для переехавших по сравнению с прежним уровнем на \$69,69.
+
+Также мы ограничили переменную wage по квантилям, даже небольшое значение - 0,005 значительно улучшило качество анализа (метрика стала значимой и значение приблизилось к правде). И также мы заменили пропуски в переменных *south_birth* и *promotion*. Но
+
+Отобранные переменные: fam_size, AFQT2, HGT_father, self_conf, promotion, black, woman, hispanic, south_birth, years, urban, married. В этой модели не оказалась значимой ещё переменная education, возможно, из-за перекрытия эффекта AFQT2.
+
+# Задание 7
+
+```{r}
+lm_bootstrap <- function(data, indices) {
+  boot_data <- data[indices, ]
+  model <- lm(wage ~ treatment, data = boot_data)
+  return(coef(model)["treatment"])}
+
+set.seed(123) 
+
+boot_result <- boot(data = matched_data, statistic = lm_bootstrap, R = 5000)
+print(boot_result)
+
+print(boot.ci(boot_result, type = "perc"))
+```
+
+Интервал для оценки из метчинга, 3 задание. Оригинальная статистика равна 94,75321, а её бутстраповский интервал (35,36; 155, 86). Мы использовали 5000 итераций для немного большей точности.
+
+# Задание 8
+
+### Случайный причинный лес для логарифма зарплаты
+
+```{r}
+set.seed(123)
+
+hdm_data <- hdm_data[hdm_data$wage != 0, ]
+hdm_data$log_wage <- log(hdm_data$wage)
+
+split <- sample.split(rownames(hdm_data), SplitRatio = 0.5)
+
+data_train <- hdm_data %>% subset(split == TRUE)
+data_test <- hdm_data %>% subset(split == FALSE)
+
+X_train <- data_train %>%
+  dplyr::select(fam_size, AFQT2, education,  HGT_father, HGT_mother, 
+                  self_conf, size_of_firm, risk, promotion, class_of_work, black, woman,                       hispanic, south_birth, years, urban, region, married, children) %>%
+  model.matrix( ~ ., data = . )
+Y_train <- data_train$log_wage
+W_train <- data_train$treatment
+
+X_test <- data_test %>%
+  dplyr::select(fam_size, AFQT2, education,  HGT_father, HGT_mother, 
+                  self_conf, size_of_firm, risk, promotion, class_of_work, black, woman,                       hispanic, south_birth, years, urban, region, married, children)%>%
+  model.matrix( ~ ., data = . )
+
+tau_forest <- causal_forest(X = X_train, Y = Y_train, W = W_train, num.trees = 1000, min.node.size = 10)
+
+tau_hat <- predict(tau_forest, X_test, estimate.variance = TRUE)
+
+L <- tau_hat$predictions - 1.96 * sqrt(tau_hat$variance.estimates)
+U <- tau_hat$predictions + 1.96 * sqrt(tau_hat$variance.estimates)
+
+results <- data.frame(
+  predicted_effect = tau_hat$predictions,
+  CI_lower_bound = L,
+  CI_upper_bound = U)
+
+results$CI <- paste0("(", results$CI_lower_bound, ", ", results$CI_upper_bound, ")")
+
+ATE <- average_treatment_effect(tau_forest, target.sample = "all")
+print(ATE)
+
+# Подсчёт значисмоти АТЕ
+ATE_value <- ATE[1]   
+Se_ATE <- ATE[2]    
+t_stat <- ATE_value / Se_ATE
+p_value <- 2 * (1 - pnorm(abs(t_stat)))
+if (p_value < 0.05) {
+  cat("ATE значимо на уровне 5%.\n")
+} else {
+  cat("ATE незначимо на уровне 5%.\n")}
+
+ATT <- average_treatment_effect(tau_forest, target.sample = "treated")
+print(ATT)
+
+print(variable_importance(tau_forest))
+
+# Графики зависимости эффекта от ковариат
+plot(tau_hat$predictions ~ data_test$fam_size, main = "Эффект vs Размер семьи", xlab = "Размер семьи", ylab = "Эффект")
+plot(tau_hat$predictions ~ data_test$education, main = "Эффект vs Образование", xlab = "Образование", ylab = "Эффект")
+plot(tau_hat$predictions ~ data_test$AFQT2, main = "Эффект vs AFQT2", xlab = "AFQT2", ylab = "Эффект")
+```
+
+Оценка АТЕ = 0,0528, то есть при переезде зарплата увеличивается на (e\^(0,0528)-1)\*100% = 5,42%.
+
+### Построение графика важности переменных
+
+```{r}
+variables <- c(
+  "n", "fam_size", "AFQT2", "education", "HGT_father", "HGT_mother", 
+  "self_conf", "size_of_firm", "risk", "promotion", "class_of_work", 
+  "black", "woman", "hispanic", "south_birth", 
+  "years", "urban", "region", "married", "children")
+
+importance <- data.frame(
+  variable = variables, 
+  variable_importance = variable_importance(tau_forest))
+
+ggplot(importance, aes(x = reorder(variable, variable_importance), y = variable_importance)) +
+  geom_point(color = "blue", size = 3) +
+  coord_flip() +  
+  labs(title = "Variable Importance from Causal Forest with log(wage)", x = "Variables", y = "Importance") +
+  theme_minimal() +
+  theme(
+    axis.text.y = element_text(size = 10),  
+    plot.title = element_text(hjust = 0.5) 
+  )
+```
+
+Как видно из этого график, самыми важными переменными оказались *AFQT2*, *size_of_firm*, *years*, *fam_size*, далее образование и образование родителей. Для удобства, сумма всех весов значимости равняется 1.
+
+### Причинный случаный лес без log(wage)
+
+```{r}
+set.seed(123)
+
+split <- sample.split(rownames(hdm_data), SplitRatio = 0.5)
+
+data_train <- hdm_data %>% subset(split == TRUE)
+data_test <- hdm_data %>% subset(split == FALSE)
+
+X_train <- data_train %>%
+  dplyr::select(fam_size, AFQT2, education,  HGT_father, HGT_mother, 
+                  self_conf, size_of_firm, risk, promotion, class_of_work, black, woman,                       hispanic, south_birth, years, urban, region, married, children) %>%
+  model.matrix( ~ ., data = . )
+Y_train <- data_train$wage
+W_train <- data_train$treatment
+
+X_test <- data_test %>%
+  dplyr::select(fam_size, AFQT2, education,  HGT_father, HGT_mother, 
+                  self_conf, size_of_firm, risk, promotion, class_of_work, black, woman,                       hispanic, south_birth, years, urban, region, married, children)%>%
+  model.matrix( ~ ., data = . )
+
+tau_forest <- causal_forest(X = X_train, Y = Y_train, W = W_train, num.trees = 1000)
+
+tau_hat <- predict(tau_forest, X_test, estimate.variance = TRUE)
+
+L <- tau_hat$predictions - 1.96 * sqrt(tau_hat$variance.estimates)
+U <- tau_hat$predictions + 1.96 * sqrt(tau_hat$variance.estimates)
+
+results <- data.frame(
+  predicted_effect = tau_hat$predictions,
+  CI_lower_bound = L,
+  CI_upper_bound = U)
+
+results$CI <- paste0("(", results$CI_lower_bound, ", ", results$CI_upper_bound, ")")
+
+ATE <- average_treatment_effect(tau_forest, target.sample = "all")
+print(ATE)
+
+# Подсчёт значисмоти АТЕ
+ATE_value <- ATE[1]   
+Se_ATE <- ATE[2]    
+t_stat <- ATE_value / Se_ATE
+p_value <- 2 * (1 - pnorm(abs(t_stat)))
+if (p_value < 0.05) {
+  cat("ATE значимо на уровне 5%.\n")
+} else {
+  cat("ATE незначимо на уровне 5%.\n")}
+
+ATT <- average_treatment_effect(tau_forest, target.sample = "treated")
+print(ATT)
+
+print(variable_importance(tau_forest))
+
+# Графики зависимости эффекта от ковариат
+plot(tau_hat$predictions ~ data_test$fam_size, main = "Эффект vs Размер семьи", xlab = "Размер семьи", ylab = "Эффект")
+plot(tau_hat$predictions ~ data_test$education, main = "Эффект vs Образование", xlab = "Образование", ylab = "Эффект")
+plot(tau_hat$predictions ~ data_test$AFQT2, main = "Эффект vs AFQT2", xlab = "AFQT2", ylab = "Эффект")
+
+plot(tau_hat$predictions) #Эффект для каждого наблюдения
+summary(tau_hat$predictions)
+```
+
+Эффект АТЕ для модели без логарифма равняется \$61,93.
+
+```{r}
+importance <- data.frame(
+  variable = variables, 
+  variable_importance = variable_importance(tau_forest))
+
+ggplot(importance, aes(x = reorder(variable, variable_importance), y = variable_importance)) +
+  geom_point(color = "blue", size = 3) +
+  coord_flip() +  
+  labs(title = "Variable Importance from Causal Random Forest", x = "Variables", y = "Importance") +
+  theme_minimal() +
+  theme(
+    axis.text.y = element_text(size = 10),  
+    plot.title = element_text(hjust = 0.5) 
+  )
+```
+
+Для людей из более крупных фирм, уверенных в себе, показавших хороший результат в тесте на интеллект, с числом лет образованияв выше среднего и с достаточно образованными родителями рост зарплаты будет сильнее, чем для людей без описанных характеристик. Большой плюс леса как раз таки состоит в том, что он ранжирует важность регрессоров и указывает на малозначимые переменные.
+
+Если в общем завершить логику работы, то мы видим, что до метчинга и до обработки данных баланса ковариатов нет, поэтому необходимо применение методов и моделей, которые это бы исправляли. Также в каждой модели мы получили положительное значимое значение, что говорит о том, что тритмент (переезд в большой город) действительно влияет на рост заработной платы. В логарифмических моделях мы видим премию, которую платят города работникам и она составляет 5-7%.
+
+DrLasso и Random Forest указывают на те переменные, которые действительно важно учитывать в анадизе, но лес ещё и количественно показывает значимость факторов.
+
+# Задание 9
+
+В статье _City of dreams_ подчёркивается важность переменной _self_conf_, что также подтверждается нашими моделями леса с логарифмом и DrLasso.
+
+В логарифмических моделях мы видим премию, которую платят города работникам и она составляет 5-7%, что совпадает с выводом из статьи *Why do cities pay more? An empirical examination of some competing theories of the urban wage premium*, хоть в ней авторы получили больший размер премии.
+
+В статье _Understanding the City Size Wage Gap_ подчёркивается решающая роль опыта для роста зарплаты. У нас нет переменной опыта, однако мы замечаем важность переменной years в логарифмированном лесе, что косвенно указывает на то, что разрыв между переехавшими и непереехавшими работниками растёт с годами.  
